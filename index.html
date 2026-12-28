@@ -526,6 +526,8 @@
 
       const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) ||
         (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+      const isAndroid = /Android/i.test(navigator.userAgent);
+      const isMobile = isIOS || isAndroid;
       const isInAppBrowser = /(Zalo|FBAN|FBAV|Instagram|Line|MicroMessenger|TikTok)/i.test(navigator.userAgent);
 
       const safeStorage = {
@@ -568,6 +570,8 @@
         audioUnlocked: false,
         restartAfterSpeak: null,
         lastSpokenKey: '',
+        lastMicStopAt: 0,
+        micStartTimer: null,
         hasServerTTS: false,
         hasServerTranslate: false,
         audioCache: new Map(),
@@ -731,15 +735,20 @@
       // Tiny silent WAV data URI to unlock <audio> playback on iOS Safari / Android Chrome
       const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
-      function unlockAudioTTS(silent = true) {
+      function unlockAudioTTS(silent = true, force = false) {
+        if (state.audioUnlocked && !force) return;
         try {
-          if (els.ttsAudio) {
+          if (els.ttsAudio && els.ttsAudio.paused) {
             els.ttsAudio.src = SILENT_WAV;
             const p = els.ttsAudio.play();
-            if (p && typeof p.then === 'function') p.catch(() => {});
+            if (p && typeof p.then === 'function') {
+              p.then(() => {
+                try { els.ttsAudio.pause(); els.ttsAudio.currentTime = 0; } catch {}
+              }).catch(() => {});
+            }
           }
         } catch {}
-        if ('speechSynthesis' in window) {
+        if ('speechSynthesis' in window && !isMobile) {
           try {
             if (window.speechSynthesis.paused) window.speechSynthesis.resume();
             const u = new SpeechSynthesisUtterance(silent ? ' ' : 'Đã bật âm thanh');
@@ -812,11 +821,24 @@
         return new Promise((resolve, reject) => {
           const audio = els.ttsAudio;
           if (!audio) return reject(new Error('No audio element'));
+          let done = false;
+          const finish = (ok, err) => {
+            if (done) return;
+            done = true;
+            clearTimeout(wd);
+            audio.onended = null;
+            audio.onerror = null;
+            if (ok) resolve(true);
+            else reject(err || new Error('Audio playback failed'));
+          };
+          const estMs = Math.max(4000, Math.min(25000, text.length * 190 / Math.max(0.65, rate) + 3500));
+          const wd = setTimeout(() => finish(true), estMs);
+          try { audio.pause(); audio.currentTime = 0; } catch {}
           audio.src = url;
-          audio.onended = () => resolve(true);
-          audio.onerror = () => reject(new Error('Audio decode error'));
+          audio.onended = () => finish(true);
+          audio.onerror = () => finish(false, new Error('Audio decode error'));
           const p = audio.play();
-          if (p && typeof p.catch === 'function') p.catch(reject);
+          if (p && typeof p.catch === 'function') p.catch(err => finish(false, err));
         });
       }
 
@@ -1229,16 +1251,25 @@
         }
       }
 
+      function destroyRecognition() {
+        if (!recognition) return;
+        const old = recognition;
+        recognition = null;
+        try { old.onresult = null; old.onerror = null; old.onend = null; old.onstart = null; } catch {}
+        try { old.abort(); } catch {
+          try { old.stop(); } catch {}
+        }
+        state.lastMicStopAt = Date.now();
+      }
+
       function stopListening(silent = false) {
         clearTimeout(state.silenceTimer);
         clearTimeout(state.liveDebounce);
+        clearTimeout(state.micStartTimer);
         const pending = currentInterim.trim();
         const prevLang = state.listeningLang;
         state.listeningLang = null;
-        if (recognition) {
-          try { recognition.onend = null; recognition.stop(); } catch {}
-          recognition = null;
-        }
+        destroyRecognition();
         stopAudioMeter();
         updateMicUI();
         if (!silent && pending && prevLang) {
@@ -1250,8 +1281,9 @@
       }
 
       function startListening(lang) {
-        // Always unlock mobile audio on direct mic tap
-        unlockAudioTTS(true);
+        // Only unlock audio once on first gesture — re-playing silent WAV on every mic tap
+        // hijacks AVAudioSession on iOS/Android and blocks the 2nd SpeechRecognition session!
+        if (!state.audioUnlocked) unlockAudioTTS(true);
         haptic(25);
 
         if (state.listeningLang === lang) {
@@ -1281,75 +1313,102 @@
         els.interimPinyin.classList.add('hidden');
         els.interimBox.classList.remove('hidden');
 
-        try {
-          recognition = new SpeechRecognition();
-          recognition.lang = lang === 'vi' ? 'vi-VN' : state.settings.accent;
-          recognition.interimResults = true;
-          recognition.continuous = true;
-          recognition.maxAlternatives = 1;
+        // Give mobile audio hardware a brief cooldown after previous stop/abort/playback
+        const elapsed = Date.now() - (state.lastMicStopAt || 0);
+        const delayMs = isMobile && elapsed < 320 ? (320 - elapsed) : 0;
 
-          recognition.onresult = (event) => {
-            let finalText = '';
-            let interimText = '';
-            for (let i = event.resultIndex; i < event.results.length; i++) {
-              const transcript = event.results[i][0].transcript;
-              if (event.results[i].isFinal) finalText += transcript;
-              else interimText += transcript;
-            }
+        clearTimeout(state.micStartTimer);
+        state.micStartTimer = setTimeout(() => {
+          if (state.listeningLang !== lang) return;
+          destroyRecognition();
 
-            if (finalText.trim()) {
-              stopListening(true);
-              finalizeUtterance(finalText.trim(), lang);
-              return;
-            }
+          try {
+            const rec = new SpeechRecognition();
+            recognition = rec;
+            rec.lang = lang === 'vi' ? 'vi-VN' : state.settings.accent;
+            rec.interimResults = true;
+            // Mobile Safari & Android Chrome release hardware cleanly on single-utterance mode
+            rec.continuous = !isMobile;
+            rec.maxAlternatives = 1;
 
-            currentInterim = interimText.trim();
-            if (currentInterim) {
-              els.interimText.textContent = currentInterim;
-              els.chatArea.scrollTop = els.chatArea.scrollHeight;
-              scheduleLivePreview(currentInterim, lang);
+            rec.onresult = (event) => {
+              if (recognition !== rec) return;
+              let finalText = '';
+              let interimText = '';
+              for (let i = event.resultIndex; i < event.results.length; i++) {
+                const transcript = event.results[i][0].transcript;
+                if (event.results[i].isFinal) finalText += transcript;
+                else interimText += transcript;
+              }
 
-              // Adaptive silence timer (shorter if ends with punctuation)
-              const hasPunct = /[。？！.?!]$/.test(currentInterim);
-              const waitMs = hasPunct ? Math.min(600, state.settings.silenceMs) : state.settings.silenceMs;
-              clearTimeout(state.silenceTimer);
-              state.silenceTimer = setTimeout(() => {
-                if (state.listeningLang === lang && currentInterim.trim()) {
-                  const toSend = currentInterim.trim();
-                  stopListening(true);
-                  finalizeUtterance(toSend, lang);
-                }
-              }, waitMs);
-            }
-          };
+              if (finalText.trim()) {
+                stopListening(true);
+                finalizeUtterance(finalText.trim(), lang);
+                return;
+              }
 
-          recognition.onerror = (ev) => {
-            if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
-              stopListening(true);
-              setStatus('Chưa cấp quyền Micro', 'error');
-              showToast('Vui lòng cho phép quyền Micro trong trình duyệt');
-            } else if (ev.error === 'no-speech') {
-              // ignore brief silence
-            }
-          };
+              currentInterim = interimText.trim();
+              if (currentInterim) {
+                els.interimText.textContent = currentInterim;
+                els.chatArea.scrollTop = els.chatArea.scrollHeight;
+                scheduleLivePreview(currentInterim, lang);
 
-          recognition.onend = () => {
-            // If mobile browser ended recognition prematurely while we still have interim text
-            if (state.listeningLang === lang && currentInterim.trim()) {
-              const toSend = currentInterim.trim();
-              stopListening(true);
-              finalizeUtterance(toSend, lang);
-            } else if (state.listeningLang === lang) {
-              try { recognition.start(); } catch { stopListening(true); }
-            }
-          };
+                // Adaptive silence timer (shorter if ends with punctuation)
+                const hasPunct = /[。？！.?!]$/.test(currentInterim);
+                const waitMs = hasPunct ? Math.min(600, state.settings.silenceMs) : state.settings.silenceMs;
+                clearTimeout(state.silenceTimer);
+                state.silenceTimer = setTimeout(() => {
+                  if (state.listeningLang === lang && currentInterim.trim()) {
+                    const toSend = currentInterim.trim();
+                    stopListening(true);
+                    finalizeUtterance(toSend, lang);
+                  }
+                }, waitMs);
+              }
+            };
 
-          recognition.start();
-          startAudioMeter();
-        } catch {
-          stopListening(true);
-          setStatus('Không khởi động được Micro', 'error');
-        }
+            rec.onerror = (ev) => {
+              if (recognition !== rec) return;
+              if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+                stopListening(true);
+                setStatus('Chưa cấp quyền Micro', 'error');
+                showToast('Vui lòng cho phép quyền Micro trong trình duyệt');
+              } else if (ev.error === 'audio-capture') {
+                stopListening(true);
+                setStatus('Micro đang bận, hãy bấm lại', 'error');
+                showToast('Micro đang bị app khác giữ hoặc chưa nhả — chạm lại để nói');
+              } else if (ev.error === 'network') {
+                stopListening(true);
+                setStatus('Mất kết nối nhận giọng', 'error');
+                showToast('Lỗi mạng khi nhận giọng nói');
+              } else if (ev.error === 'aborted') {
+                stopListening(true);
+              } else if (ev.error === 'no-speech') {
+                // ignore brief silence; onend will reset cleanly on mobile
+              }
+            };
+
+            rec.onend = () => {
+              if (recognition !== rec) return;
+              state.lastMicStopAt = Date.now();
+              if (state.listeningLang === lang && currentInterim.trim()) {
+                const toSend = currentInterim.trim();
+                stopListening(true);
+                finalizeUtterance(toSend, lang);
+              } else if (state.listeningLang === lang) {
+                // On mobile, cleanly reset instead of looping start() which triggers InvalidStateError
+                stopListening(true);
+              }
+            };
+
+            rec.start();
+            startAudioMeter();
+          } catch (err) {
+            stopListening(true);
+            setStatus('Không khởi động được Micro — thử bấm lại', 'error');
+            showToast('Đợi 1 giây rồi chạm lại nút Micro nhé');
+          }
+        }, delayMs);
       }
 
       // ============================================================
@@ -1586,7 +1645,7 @@
       els.btnStopSpeak.addEventListener('click', stopSpeaking);
 
       els.btnUnlockAudio.addEventListener('click', () => {
-        unlockAudioTTS(false);
+        unlockAudioTTS(false, true);
         showToast('Đã bật âm thanh đọc tự động');
       });
 
