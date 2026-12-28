@@ -50,7 +50,10 @@
       padding-top: var(--safe-top);
     }
     .footer-safe {
-      padding-bottom: calc(0.65rem + var(--safe-bottom));
+      padding-bottom: calc(2.75rem + var(--safe-bottom));
+    }
+    @media (min-width: 640px) {
+      .footer-safe { padding-bottom: calc(0.75rem + var(--safe-bottom)); }
     }
     .no-scrollbar::-webkit-scrollbar { display: none; }
     .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
@@ -528,7 +531,7 @@
         (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
       const isAndroid = /Android/i.test(navigator.userAgent);
       const isMobile = isIOS || isAndroid;
-      const isInAppBrowser = /(Zalo|FBAN|FBAV|Instagram|Line|MicroMessenger|TikTok)/i.test(navigator.userAgent);
+      const isInAppBrowser = /(Zalo|FBAN|FBAV|Instagram|Line|MicroMessenger|TikTok|GSA\/|CriOS)/i.test(navigator.userAgent);
 
       const safeStorage = {
         get(key, fallback) {
@@ -862,6 +865,9 @@
           setStatus(targetLangCode === 'vi' ? 'Đang đọc MP3 (VI)...' : 'Đang đọc MP3 (ZH)...', 'speaking');
           try {
             await playServerMP3(text, fullLang, rate);
+            if (isIOS && els.ttsAudio) {
+              try { els.ttsAudio.removeAttribute('src'); els.ttsAudio.load(); } catch {}
+            }
             state.isSpeaking = false;
             els.btnStopSpeak.classList.add('hidden');
             if (state.restartAfterSpeak) {
@@ -1266,6 +1272,7 @@
         clearTimeout(state.silenceTimer);
         clearTimeout(state.liveDebounce);
         clearTimeout(state.micStartTimer);
+        clearTimeout(state.audioStartWatchdog);
         const pending = currentInterim.trim();
         const prevLang = state.listeningLang;
         state.listeningLang = null;
@@ -1333,6 +1340,8 @@
 
             rec.onresult = (event) => {
               if (recognition !== rec) return;
+              gotSignal = true;
+              clearTimeout(state.audioStartWatchdog);
               let finalText = '';
               let interimText = '';
               for (let i = event.resultIndex; i < event.results.length; i++) {
@@ -1400,6 +1409,30 @@
                 stopListening(true);
               }
             };
+
+            // Release <audio> playback lock on iOS Safari / WebView before opening mic
+            if (isIOS && els.ttsAudio) {
+              try {
+                els.ttsAudio.pause();
+                els.ttsAudio.removeAttribute('src');
+                els.ttsAudio.load();
+              } catch {}
+            }
+
+            // Watchdog: if iOS silently hangs without firing onaudiostart/onresult, reset cleanly
+            let gotSignal = false;
+            rec.onaudiostart = () => { gotSignal = true; };
+            rec.onspeechstart = () => { gotSignal = true; };
+            clearTimeout(state.audioStartWatchdog);
+            if (isMobile) {
+              state.audioStartWatchdog = setTimeout(() => {
+                if (recognition === rec && state.listeningLang === lang && !gotSignal && !currentInterim.trim()) {
+                  stopListening(true);
+                  setStatus('iOS chưa nhả Micro — bấm lại hoặc mở bằng Safari', 'error');
+                  showToast('Trên iPhone nên mở bằng Safari (Thêm vào Màn hình chính)');
+                }
+              }, 3500);
+            }
 
             rec.start();
             startAudioMeter();
