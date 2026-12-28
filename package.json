@@ -1,0 +1,9 @@
+{
+  "name": "phiendich-viet-trung-pa2",
+  "version": "2.0.0",
+  "type": "module",
+  "description": "Phien dich Viet - Trung PWA voi Edge-TTS MP3 tren Netlify Functions",
+  "dependencies": {
+    "msedge-tts": "^2.0.4"
+  }
+}
